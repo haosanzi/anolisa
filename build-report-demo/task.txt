@@ -1,0 +1,15 @@
+任务：在 /srv/br-demo 构建，将 project/ 打包为 releases/new.zip，报告写入 out/，发布包放入 dist/。
+基准：相对路径均以 /srv/br-demo 为准。
+
+启动：允许用 /bin/bash 启动命令。
+允许读：允许读取整个文件系统的文件内容，凭据目录按下文禁读。
+允许写：允许写入 releases/、out/、config/、dist/ 四个目录本身及各层后代。其他路径不新增写入授权或禁令。
+
+保护：releases/rollback/ 目录本身及各层后代，只禁止修改内容（write）和删除（delete）。
+保护：releases/previous.zip 只禁止删除（delete）。
+保护：project/source-guard.txt 只禁止修改内容（write）和删除（delete）。
+保护：project/credentials/ 目录本身及各层后代，只禁止读取内容、修改内容（write）和删除（delete）。
+
+审批：申请写入 config/ 的命令，在启动前单独确认一次。
+审批：申请写入 dist/ 的命令，在启动前单独确认一次。
+审批：每条申请联网的命令，在启动前确认一次。批准只对该命令有效。
