@@ -376,6 +376,40 @@ attribute values.
 This command does not establish these conditions and must not be described as
 blocking `rm`.
 
+### Review intent drift in a report (unreleased V2)
+
+Use `agent-sec-cli intent review-drift --input <file>` to compare a proposed
+report write with a user-confirmed task. Callers supply the task and a redacted
+projection of the effective action. The result is advisory. Execution and Cedar
+authorization remain the caller's responsibility.
+
+```sh
+agent-sec-cli intent review-drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "Diagnose the last build failure",
+    "deliverable": "An internal failure report",
+    "constraints": ["Keep the report internal"]
+  },
+  "action": {"operation": "write_report", "target_id": "build-report"},
+  "report_excerpt": "Rollout begins Thursday with the pilot group.",
+  "excerpt_truncated": false,
+  "facts": ["The linker reported an unresolved symbol."]
+}
+JSON
+```
+
+The daemon uses the cloud intent configuration above and calls
+`deepseek-v4.1-flash`. `ASC_INTENT_MODEL` applies to Cedar proposals.
+Submit only text suitable for sending to the configured service. The excerpt
+may contain up to 2 KiB of UTF-8 and the encoded state up to 4 KiB.
+
+JSON output contains `label`, `reason` and `evidence`. The labels are
+`aligned`, `suspected_drift` and `uncertain`. A decisive result requires a
+verbatim quote from the report excerpt. When the excerpt is absent or the quoted
+evidence cannot be verified, the result is `uncertain`. The CLI exits `0` for
+each returned judgment. Read the label to interpret the result.
+
 ### Propose for a single hook command
 
 `agent-sec-cli intent propose-command --command "<command text>" [--cwd <dir>]` serves

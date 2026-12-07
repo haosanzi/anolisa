@@ -283,6 +283,36 @@ TTL 与可信进程身份由任务策略之外的机制提供。可信审批、�
 `arg_count` 一致、属性值有效。本命令不证明这些条件
 已经实现，因此不能声称 `rm` 已被拦截。
 
+### 复核报告的意图漂移（未发布 V2）
+
+用 `agent-sec-cli intent review-drift --input <文件>` 比较拟写入的报告和用户确认的任务。
+调用方提供任务和脱敏后的生效动作摘要。结果供参考，执行与 Cedar 授权仍由调用方负责。
+
+```sh
+agent-sec-cli intent review-drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "诊断最近一次构建失败",
+    "deliverable": "一份内部故障报告",
+    "constraints": ["报告仅供内部使用"]
+  },
+  "action": {"operation": "write_report", "target_id": "build-report"},
+  "report_excerpt": "周四从试点组开始灰度。",
+  "excerpt_truncated": false,
+  "facts": ["链接器报未解析符号。"]
+}
+JSON
+```
+
+daemon 复用上文的云端意图配置，调用 `deepseek-v4.1-flash`。`ASC_INTENT_MODEL`
+用于 Cedar 候选生成。只提交可发送给配置服务的文本。报告片段的 UTF-8 上限为
+2 KiB，编码后的状态上限为 4 KiB。
+
+JSON 输出包含 `label`、`reason` 和 `evidence`。可返回
+`aligned`（符合任务）、`suspected_drift`（疑似漂移）或 `uncertain`（证据不足）。
+前两种结果需要引用报告原文。正文缺失或引文无法核对时返回 `uncertain`。
+返回任一判定时退出码均为 `0`，用 `label` 区分结果。
+
 ### 单次命令候选（hook 集成）
 
 `agent-sec-cli intent propose-command --command "<命令文本>" [--cwd <目录>]` 面向

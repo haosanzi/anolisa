@@ -65,6 +65,17 @@ pub const INTENT_PROPOSE: &str = "intent.propose";
 /// Generates unapproved Cedar from command/cwd without modifying existing policies.
 pub const INTENT_PROPOSE_COMMAND: &str = "intent.propose_command";
 
+/// Reviews one proposed report action against a caller-supplied task.
+pub const INTENT_REVIEW_DRIFT: &str = "intent.review_drift";
+
+/// Whether a method uses the shared intent request budget.
+pub fn is_intent_method(name: &str) -> bool {
+    matches!(
+        name,
+        INTENT_PROPOSE | INTENT_PROPOSE_COMMAND | INTENT_REVIEW_DRIFT
+    )
+}
+
 /// Scan one Bash or Python snippet for pre-execution security issues.
 pub const ACTION_CODE_SCAN: &str = "action.code_scan";
 /// Detect personal information and credentials without authorizing an operation.
@@ -259,6 +270,8 @@ pub enum MethodId {
     IntentPropose,
     /// Derives Cedar requirements for one command; no authorization or publication side effects.
     IntentProposeCommand,
+    /// Advisory semantic review for one report write.
+    IntentReviewDrift,
     /// Runtime authorization and owner-bound execution reporting.
     Authorization(AuthorizationMethod),
     /// Process health for any authenticated local peer.
@@ -320,6 +333,7 @@ impl MethodId {
             Self::Health
             | Self::IntentPropose
             | Self::IntentProposeCommand
+            | Self::IntentReviewDrift
             | Self::Gateway(GatewayMethod::Status | GatewayMethod::Ca)
             | Self::Authorization(_)
             | Self::Action(_)
@@ -338,6 +352,7 @@ pub fn resolve(method: &str) -> Option<MethodId> {
         DAEMON_HEALTH => Some(MethodId::Health),
         INTENT_PROPOSE => Some(MethodId::IntentPropose),
         INTENT_PROPOSE_COMMAND => Some(MethodId::IntentProposeCommand),
+        INTENT_REVIEW_DRIFT => Some(MethodId::IntentReviewDrift),
         AUTHORIZATION_EVALUATE => Some(MethodId::Authorization(AuthorizationMethod::Evaluate)),
         AUTHORIZATION_REPORT => Some(MethodId::Authorization(AuthorizationMethod::Report)),
         AUTHORIZATION_CLAIM => Some(MethodId::Authorization(AuthorizationMethod::Claim)),

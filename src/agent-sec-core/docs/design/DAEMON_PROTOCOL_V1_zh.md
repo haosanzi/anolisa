@@ -1322,6 +1322,28 @@ CLI 在渲染前对返回的 Cedar 重新执行一次本地校验。两种结果
 版本/字段/路径/预算拒绝、异常模型响应、客户端复核及取消/过期结果丢弃。
 测试不调用真实模型或执行 sandbox，不构成模型推导质量或完整运行链路的证据。
 
+### 19.2 [TARGET V2，已实现] 报告意图漂移复核
+
+`intent.review_drift` 接收 `{"format_version":"asc.intent.drift.request.v1","state":{...}}`。
+状态使用[策略 CLI 示例](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
+中的字段。调用方提供用户确认的 `task.goal`、`task.deliverable`、可选
+`task.constraints`、拟执行的 `action`、可选 `report_excerpt`、必填
+`excerpt_truncated` 和可选 `facts`。`action.operation` 为 `write_report`，
+`action.target_id` 是调用方的目标标识。daemon 按请求完成复核，任务和动作均来自本次请求。
+
+该方法面向经过内核认证的本地调用方，沿用 Intent 请求预算、35 秒调度时限和每
+UID 同时一个、全局同时四个的模型调用限制。模型请求只调用一次。送往模型的 JSON
+状态最多 4 KiB，任务目标和交付物各最多 512 字节，动作目标标识最多 256 字节，
+片段最多 2 KiB，约束和事实各最多 8 条。daemon 将状态与固定提示词发给云端模型
+`deepseek-v4.1-flash`。
+
+成功返回 `{label, reason, evidence}`。标签为 `aligned`、`suspected_drift` 或
+`uncertain`。前两种判断的证据为正文的连续原文，`uncertain` 的证据为 `null`。
+缺失正文、不可用的模型输出与无法核对的引文返回 `uncertain`。配置、传输失败
+返回 `unavailable`，取消或过期返回 `deadline_exceeded`。结果仅供语义复核。
+`drift_api_checks_grounding_and_validates_input_before_cloud_use` 覆盖实际 dispatcher、
+原文核对、模型选择和调用前的输入检查。
+
 ## V2 sandbox 授权扩展
 
 `authorization.evaluate`、`authorization.claim` 与 `authorization.report` 使用现有 UDS、JSON 信封和 peer UID，
