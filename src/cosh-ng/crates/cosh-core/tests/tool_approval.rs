@@ -328,3 +328,93 @@ name = "test-hook"
         "hook notification should contain message"
     );
 }
+
+#[test]
+fn prompt_approval_continuation_runs_only_for_an_accepted_prompt() {
+    for decision in [Some("allow"), Some("allow_always"), Some("deny"), None] {
+        let home = tempfile::tempdir().expect("temp home");
+        let mut command = one_shot_prompt_ask_command(home.path());
+        let script = home.path().join("approval.py");
+        let applied = home.path().join("applied");
+        fs::write(
+            &script,
+            r#"
+import json
+from pathlib import Path
+import sys
+
+event = json.load(sys.stdin)
+if "prompt_approval" not in event:
+    assert event["prompt_approval_supported"]
+    print(json.dumps({
+        "decision": "ask",
+        "systemMessage": "Old task to proposed task",
+        "hookSpecificOutput": {"on_approval": {"revision": "fixture"}},
+    }))
+else:
+    assert event["prompt"] == "review this prompt"
+    assert event["prompt_approval"] == {"revision": "fixture"}
+    Path(sys.argv[1]).write_text("applied")
+    print(json.dumps({"decision": "allow"}))
+"#,
+        )
+        .expect("write approval hook");
+        let config = home.path().join(".copilot-shell/config.toml");
+        let source = fs::read_to_string(&config).expect("read config");
+        let source = source
+            .lines()
+            .map(|line| {
+                if line.starts_with("command =") {
+                    format!(
+                        "command = 'python3 {} {}'",
+                        script.display(),
+                        applied.display()
+                    )
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(config, source).expect("update hook command");
+        let mut child = command.spawn().expect("spawn cosh-core");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        writeln!(
+            stdin,
+            r#"{{"type":"approval_receipt","request_id":"req-0"}}"#
+        )
+        .expect("send the host receipt");
+        if let Some(decision) = decision {
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": "req-0",
+                                 "response": {"behavior": decision}},
+                })
+            )
+            .expect("send the user's decision");
+        }
+        let output = wait_with_stdin_open(child, stdin);
+        let messages = output_messages(&output);
+        assert!(
+            messages.iter().any(|event| {
+                event["subtype"] == "hook_notification"
+                    && event["status"] == "Old task to proposed task"
+            }),
+            "{messages:?}"
+        );
+        assert_eq!(applied.exists(), decision == Some("allow"), "{messages:?}");
+        assert_eq!(output.status.success(), decision.is_some(), "{messages:?}");
+        if decision == Some("allow_always") {
+            assert!(
+                output
+                    .stdout
+                    .windows(b"Task updates require a one-time confirmation.".len())
+                    .any(|bytes| bytes == b"Task updates require a one-time confirmation."),
+                "{messages:?}"
+            );
+        }
+    }
+}

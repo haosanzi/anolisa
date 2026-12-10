@@ -10,6 +10,9 @@ mod types;
 pub use types::{Action, DriftResult, DriftState, Evidence, Label, Task};
 
 const STATE_BYTES: usize = 4 * 1024;
+
+/// Maximum UTF-8 length of a user task goal, including a native prompt used verbatim.
+pub const TASK_GOAL_BYTES: usize = 1536;
 const SYSTEM: &str = include_str!("../prompts/intent-drift.md");
 
 /// Errors that prevent a drift check, without carrying the task or action text.
@@ -79,7 +82,7 @@ impl PreparedDrift<'_> {
 }
 
 fn encode_state(state: &DriftState) -> Result<String, DriftError> {
-    if state.task.goal.len() > 512
+    if state.task.goal.len() > TASK_GOAL_BYTES
         || state.task.deliverable.len() > 512
         || state.action.operation.len() > 256
         || state

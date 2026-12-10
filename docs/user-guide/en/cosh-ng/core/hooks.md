@@ -89,6 +89,15 @@ multiple Hooks for an event must run in order.
 
 ## Add context or child-process variables
 
+A `UserPromptSubmit` hook can request an approval callback when its input
+contains `prompt_approval_supported: true`. Return `decision: "ask"`, a
+user-visible preview in `systemMessage`, and continuation data in
+`hookSpecificOutput.on_approval`. On explicit host approval, Cosh runs the
+same hook with the original prompt and that data in `prompt_approval`.
+The callback acknowledges success with `decision: "allow"` before the
+prompt proceeds. Rejection and timeout end the request without running the
+callback. This callback wait is capped at two minutes.
+
 `hookSpecificOutput.additional_context` adds text to the Agent context. An
 `env` map is injected into the Hook child only:
 

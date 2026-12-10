@@ -67,10 +67,21 @@ pub const INTENT_PROPOSE_COMMAND: &str = "intent.propose_command";
 
 /// Checks a proposed tool action against a caller-supplied task.
 pub const INTENT_DRIFT: &str = "intent.drift";
+/// Enqueues a background check of a proposed tool action.
+pub const INTENT_DRIFT_OBSERVE: &str = "intent.drift.observe";
+/// Reads the authenticated local peer's recent drift observations.
+pub const INTENT_DRIFT_OBSERVATIONS: &str = "intent.drift.observations";
 
 /// Whether a method uses the shared intent request budget.
 pub fn is_intent_method(name: &str) -> bool {
-    matches!(name, INTENT_PROPOSE | INTENT_PROPOSE_COMMAND | INTENT_DRIFT)
+    matches!(
+        name,
+        INTENT_PROPOSE
+            | INTENT_PROPOSE_COMMAND
+            | INTENT_DRIFT
+            | INTENT_DRIFT_OBSERVE
+            | INTENT_DRIFT_OBSERVATIONS
+    )
 }
 
 /// Scan one Bash or Python snippet for pre-execution security issues.
@@ -269,6 +280,10 @@ pub enum MethodId {
     IntentProposeCommand,
     /// Advisory intent drift check of a proposed tool action.
     IntentDrift,
+    /// Background intent drift admission.
+    IntentDriftObserve,
+    /// Reads owner-scoped intent drift history.
+    IntentDriftObservations,
     /// Runtime authorization and owner-bound execution reporting.
     Authorization(AuthorizationMethod),
     /// Process health for any authenticated local peer.
@@ -331,6 +346,8 @@ impl MethodId {
             | Self::IntentPropose
             | Self::IntentProposeCommand
             | Self::IntentDrift
+            | Self::IntentDriftObserve
+            | Self::IntentDriftObservations
             | Self::Gateway(GatewayMethod::Status | GatewayMethod::Ca)
             | Self::Authorization(_)
             | Self::Action(_)
@@ -350,6 +367,8 @@ pub fn resolve(method: &str) -> Option<MethodId> {
         INTENT_PROPOSE => Some(MethodId::IntentPropose),
         INTENT_PROPOSE_COMMAND => Some(MethodId::IntentProposeCommand),
         INTENT_DRIFT => Some(MethodId::IntentDrift),
+        INTENT_DRIFT_OBSERVE => Some(MethodId::IntentDriftObserve),
+        INTENT_DRIFT_OBSERVATIONS => Some(MethodId::IntentDriftObservations),
         AUTHORIZATION_EVALUATE => Some(MethodId::Authorization(AuthorizationMethod::Evaluate)),
         AUTHORIZATION_REPORT => Some(MethodId::Authorization(AuthorizationMethod::Report)),
         AUTHORIZATION_CLAIM => Some(MethodId::Authorization(AuthorizationMethod::Claim)),

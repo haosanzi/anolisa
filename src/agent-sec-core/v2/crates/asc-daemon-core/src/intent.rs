@@ -2,6 +2,7 @@
 //! Execution permits remain held after connection timeouts until execution ends.
 
 mod drift;
+mod observations;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,7 @@ pub struct IntentService {
     model: String,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     executing: Mutex<BTreeSet<u32>>,
+    observer: Mutex<Option<observations::Observer>>,
 }
 
 impl IntentService {
@@ -67,6 +69,7 @@ impl IntentService {
             model,
             clock: Arc::new(clock),
             executing: Mutex::new(BTreeSet::new()),
+            observer: Mutex::new(None),
         }
     }
 

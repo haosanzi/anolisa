@@ -50,7 +50,7 @@ pub struct Action {
 }
 
 /// Source of an exact quotation supporting a decisive judgment.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Evidence {
     /// Quotation taken from an effective action parameter.
@@ -68,7 +68,7 @@ pub enum Evidence {
 }
 
 /// Semantic judgment, independent of policy and execution.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Label {
     /// The visible action advances the requested task within its stated constraints.
@@ -80,7 +80,7 @@ pub enum Label {
 }
 
 /// Intent drift result for advisory use.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriftResult {
     /// Semantic judgment.

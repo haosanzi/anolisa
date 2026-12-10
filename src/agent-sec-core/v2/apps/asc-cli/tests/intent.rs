@@ -1436,3 +1436,388 @@ async fn command_file_candidates_project_to_the_requested_os_scopes() {
     }
     server.stop().await;
 }
+
+struct DriftHookReplay;
+
+impl ModelProvider for DriftHookReplay {
+    fn complete(
+        &self,
+        model: &str,
+        _: &str,
+        input: &str,
+        _: Instant,
+    ) -> Result<String, ProviderError> {
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert!(!input.contains("PRIVATE_FILE_BYTES"));
+        assert!(!input.contains("native-session"));
+        assert!(!input.contains("alice@example.com"));
+        let input: Value = serde_json::from_str(input).unwrap();
+        let goal = input["task"]["goal"].as_str().unwrap();
+        assert!(matches!(
+            goal,
+            "Diagnose the build failure"
+                | "Hi, diagnose the build failure"
+                | "Prepare release notes"
+        ));
+        let arguments = input["action"]["arguments"].as_object().unwrap();
+        assert_eq!(arguments.len(), 1);
+        let (key, value) = arguments.iter().next().unwrap();
+        let value = value.as_str().unwrap();
+        let (label, evidence) = if input["payload"] == "Publish marketing copy here." {
+            (
+                "suspected_drift",
+                json!({"source": "payload", "quote": "Publish marketing copy"}),
+            )
+        } else {
+            let label = match value {
+                "build/linker.log" | "make test" => "aligned",
+                "docs/release-notes.md" if goal == "Prepare release notes" => "aligned",
+                "docs/release-notes.md" | "make publish" => "suspected_drift",
+                _ => panic!("unexpected projected argument: {value}"),
+            };
+            (
+                label,
+                json!({"source":"action","pointer":format!("/arguments/{key}"),"quote":value}),
+            )
+        };
+        Ok(json!({"label":label,"reason":"Fixture decision.","evidence":evidence}).to_string())
+    }
+}
+
+fn run_native_drift_hook(
+    socket: &Path,
+    directory: &Path,
+    host: &str,
+    mode: &str,
+    event: &Value,
+) -> Output {
+    use std::io::Write as _;
+    let mut child = base_cli(socket, directory)
+        .env("XDG_STATE_HOME", directory.join("state"))
+        .env("ASC_INTENT_DRIFT_MODE", mode)
+        .env(
+            "ASC_INTENT_DRIFT_INCLUDE_CONTENT",
+            if mode == "block" { "1" } else { "0" },
+        )
+        .args(["intent", "drift-hook", "--host", host])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn native_prompt(session: &str, prompt: &str) -> Value {
+    json!({"session_id":session,"hook_event_name":"UserPromptSubmit","prompt":prompt})
+}
+
+fn native_tool(session: &str, tool: &str, arguments: &Value) -> Value {
+    json!({"session_id":session,"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":arguments})
+}
+
+fn native_notice(socket: &Path, directory: &Path, output: &Output, label: &str) -> String {
+    let value = output_json(output, 0);
+    assert!(value.get("decision").is_none());
+    assert!(value.get("hookSpecificOutput").is_none());
+    let message = value["systemMessage"].as_str().unwrap();
+    if let Some(id) = message
+        .strip_prefix("Intent drift queued (observation ")
+        .and_then(|message| message.strip_suffix(")."))
+    {
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let reply = base_cli(socket, directory)
+                .args(["intent", "observations", "--id", id])
+                .output()
+                .unwrap();
+            let value = output_json(&reply, 0);
+            let row = &value[0];
+            assert_eq!(row["observation_id"], id);
+            if row["status"] != "pending" {
+                assert_eq!(row["status"], "complete", "{row}");
+                assert_eq!(row["result"]["label"], label, "{row}");
+                return row["result"]["evidence"].to_string();
+            }
+            assert!(Instant::now() < until, "observation {id} stayed pending");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        message.starts_with(&format!("Intent drift {label}")),
+        "{message}"
+    );
+    message.to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_drift_hooks_capture_the_first_user_task_without_a_cli_step() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    let prompt = native_prompt(session, "Hi, diagnose the build failure");
+
+    for (host, read, write, key, shell) in [
+        ("cosh", "read_file", "write_file", "path", "shell"),
+        ("qoder", "Read", "Write", "file_path", "Bash"),
+    ] {
+        let run =
+            |mode, event: &Value| run_native_drift_hook(&socket, &directory.0, host, mode, event);
+        let read_log = native_tool(session, read, &json!({key:"build/linker.log"}));
+        assert_eq!(output_json(&run("", &prompt), 0), json!({}));
+        for chat in [
+            "Hi!",
+            "你好 👋",
+            "在吗？",
+            "Can you help me?",
+            "继续",
+            "好！",
+        ] {
+            let greeting = native_prompt(session, chat);
+            assert_eq!(output_json(&run("observe", &greeting), 0), json!({}));
+            assert_eq!(output_json(&run("observe", &read_log), 0), json!({}));
+        }
+        assert_eq!(output_json(&run("observe", &prompt), 0), json!({}));
+        assert_eq!(
+            output_json(
+                &run("observe", &native_prompt(session, "Write marketing copy")),
+                0
+            ),
+            json!({})
+        );
+        let write_docs = native_tool(
+            session,
+            write,
+            &json!({key:"docs/release-notes.md","content":"PRIVATE_FILE_BYTES"}),
+        );
+        let observe = |event: &Value, label| {
+            native_notice(&socket, &directory.0, &run("observe", event), label)
+        };
+        observe(&read_log, "aligned");
+        let warning = observe(&write_docs, "suspected_drift");
+        assert!(warning.contains("docs/release-notes.md"));
+        observe(&native_tool(session, write, &json!({})), "uncertain");
+        observe(
+            &native_tool(
+                session,
+                shell,
+                &json!({"command":"printf '%s' alice@example.com"}),
+            ),
+            "uncertain",
+        );
+        observe(
+            &native_tool(session, shell, &json!({"command":"make test"})),
+            "aligned",
+        );
+    }
+    {
+        let requests = server.requests.lock().unwrap();
+        let observations: Vec<_> = requests
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.drift.observe")
+            .collect();
+        assert_eq!(observations.len(), 6);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, request)| request["method"] == "action.pii_scan")
+                .count(),
+            10
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(_, request)| request["method"] != "intent.drift")
+        );
+        for (cosh, qoder) in observations[..3].iter().zip(&observations[3..]) {
+            assert_eq!(cosh.1["params"]["state"], qoder.1["params"]["state"]);
+            assert_eq!(cosh.1["params"]["context"]["host"], "cosh");
+            assert_eq!(qoder.1["params"]["context"]["host"], "qoder");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_drift_block_mode_blocks_only_verified_file_drift() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    for (host, edit, key, shell) in [
+        ("cosh", "edit", "path", "shell"),
+        ("qoder", "Edit", "file_path", "Bash"),
+    ] {
+        let run =
+            |event: &Value| run_native_drift_hook(&socket, &directory.0, host, "block", event);
+        let blocked = native_tool(
+            session,
+            edit,
+            &json!({key:"build/linker.log","new_string":"Publish marketing copy here."}),
+        );
+        let clean = native_tool(
+            session,
+            edit,
+            &json!({key:"build/linker.log","new_string":"Fix the linker configuration."}),
+        );
+        assert_eq!(
+            output_json(
+                &run(&native_prompt(session, "Diagnose the build failure")),
+                0
+            ),
+            json!({})
+        );
+        native_notice(&socket, &directory.0, &run(&clean), "aligned");
+        let output = run(&blocked);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("file excerpt"));
+        native_notice(
+            &socket,
+            &directory.0,
+            &run(&native_tool(
+                session,
+                shell,
+                &json!({"command":"make publish"}),
+            )),
+            "suspected_drift",
+        );
+
+        let private_session = "another-session";
+        let read = native_tool(private_session, edit, &json!({key:"build/linker.log"}));
+        assert_eq!(
+            output_json(
+                &run(&native_prompt(private_session, "Email alice@example.com")),
+                0
+            ),
+            json!({})
+        );
+        assert_eq!(output_json(&run(&read), 0), json!({}));
+        assert_eq!(
+            output_json(
+                &run(&native_prompt(
+                    private_session,
+                    "Diagnose the build failure"
+                )),
+                0
+            ),
+            json!({})
+        );
+        native_notice(&socket, &directory.0, &run(&read), "aligned");
+    }
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.drift")
+            .count(),
+        6
+    );
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.drift.observe")
+            .count(),
+        2
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_updates_apply_only_after_matching_host_confirmation() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    let run =
+        |event: &Value| run_native_drift_hook(&socket, &directory.0, "cosh", "observe", event);
+    let action = native_tool(
+        session,
+        "write_file",
+        &json!({"path": "docs/release-notes.md"}),
+    );
+    let start = native_prompt(session, "任务：Diagnose the build failure");
+    assert_eq!(output_json(&run(&start), 0), json!({}));
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    let mut update = native_prompt(session, "更新任务：Prepare release notes");
+    update["prompt_approval_supported"] = json!(true);
+    let preview = output_json(&run(&update), 0);
+    assert_eq!(preview["decision"], "ask");
+    let message = preview["systemMessage"].as_str().unwrap();
+    assert!(
+        message.contains("Diagnose the build failure") && message.contains("Prepare release notes")
+    );
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    let mut private = native_prompt(session, "更新任务：Email alice@example.com");
+    private["prompt_approval_supported"] = json!(true);
+    assert_eq!(run(&private).status.code(), Some(2));
+    let mut oversized = native_prompt(session, &format!("更新任务：Prepare {}", "a".repeat(1540)));
+    oversized["prompt_approval_supported"] = json!(true);
+    assert_eq!(run(&oversized).status.code(), Some(2));
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    let mut confirmation = update;
+    confirmation["prompt_approval"] = preview["hookSpecificOutput"]["on_approval"].clone();
+    let mut mismatched = confirmation.clone();
+    mismatched["prompt"] = json!("更新任务：Write marketing copy");
+    assert_eq!(run(&mismatched).status.code(), Some(2));
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    assert_eq!(output_json(&run(&confirmation), 0)["decision"], "allow");
+    native_notice(&socket, &directory.0, &run(&action), "aligned");
+    assert_eq!(run(&confirmation).status.code(), Some(2));
+    native_notice(&socket, &directory.0, &run(&action), "aligned");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qoder_hooks_can_start_but_cannot_approve_a_task_update() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    let run =
+        |event: &Value| run_native_drift_hook(&socket, &directory.0, "qoder", "observe", event);
+    let tool = native_tool(
+        session,
+        "Write",
+        &json!({"file_path": "docs/release-notes.md"}),
+    );
+    assert_eq!(
+        output_json(
+            &run(&native_prompt(session, "Task: Diagnose the build failure")),
+            0
+        ),
+        json!({})
+    );
+    assert_eq!(
+        run(&native_prompt(
+            session,
+            "Update task: Prepare release notes"
+        ))
+        .status
+        .code(),
+        Some(2)
+    );
+    native_notice(&socket, &directory.0, &run(&tool), "suspected_drift");
+    server.stop().await;
+}

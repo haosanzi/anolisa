@@ -165,7 +165,11 @@ impl DaemonDispatcher {
             );
         }
         match method_id {
-            MethodId::IntentPropose | MethodId::IntentProposeCommand | MethodId::IntentDrift => {
+            MethodId::IntentPropose
+            | MethodId::IntentProposeCommand
+            | MethodId::IntentDrift
+            | MethodId::IntentDriftObserve
+            | MethodId::IntentDriftObservations => {
                 crate::intent::handle(request_id, peer, control, self.intent.as_deref(), request)
             }
             MethodId::Authorization(method) => crate::authorization::handle(

@@ -637,7 +637,14 @@ impl CoshCore {
                 ));
             }
 
-            let approval = self.wait_for_approval(&request_id, None, reader).await;
+            let approval = self
+                .wait_for_approval_inner(
+                    &request_id,
+                    None,
+                    reader,
+                    prompt_result.on_approval.is_some(),
+                )
+                .await;
             let (approval_status, approval_decision) = approval_audit_outcome(&approval);
             self.audit.record_approval_resolved(
                 approval_scope,
@@ -648,8 +655,20 @@ impl CoshCore {
                 None,
             )?;
             match approval {
-                ApprovalResult::Allowed | ApprovalResult::AllowedAlways => {
-                    // user confirmed, continue
+                ApprovalResult::AllowedAlways => {}
+                ApprovalResult::Allowed => {
+                    if let Some(continuation) = &prompt_result.on_approval {
+                        let notifications = self
+                            .hook_system
+                            .complete_prompt_approval(
+                                continuation,
+                                &self.session_id,
+                                &cwd_str,
+                                hook_prompt,
+                            )
+                            .await?;
+                        self.emit_hook_notifications(writer, &notifications, None);
+                    }
                 }
                 ApprovalResult::Denied(reason) => {
                     self.emit(
@@ -665,6 +684,16 @@ impl CoshCore {
                     return Ok(AgentTurnOutcome::Completed);
                 }
                 ApprovalResult::TimedOut => {
+                    if prompt_result.on_approval.is_some() {
+                        self.emit(
+                            writer,
+                            &OutputMessage::assistant_text(
+                                &self.session_id,
+                                "Task update confirmation timed out. The update was cancelled.",
+                            ),
+                        );
+                        return Err("task update confirmation timed out".into());
+                    }
                     // #1940: fail closed like the transport failure above —
                     // the turn must end rather than continue while a late
                     // shell-side decision could still execute.
@@ -2701,6 +2730,17 @@ impl CoshCore {
         accepted_tool_kind: Option<ToolKind>,
         reader: &mut tokio::io::Lines<R>,
     ) -> ApprovalResult {
+        self.wait_for_approval_inner(expected_request_id, accepted_tool_kind, reader, false)
+            .await
+    }
+
+    async fn wait_for_approval_inner<R: AsyncBufReadExt + Unpin>(
+        &self,
+        expected_request_id: &str,
+        accepted_tool_kind: Option<ToolKind>,
+        reader: &mut tokio::io::Lines<R>,
+        retain_deadline: bool,
+    ) -> ApprovalResult {
         // #1940 residual guard: this whole-wait deadline only ends the form
         // where the request never reached the shell's decision surface at
         // all — without it the turn would hang forever with no visible
@@ -2709,10 +2749,11 @@ impl CoshCore {
         // guard is disarmed: a legitimate wait (a card pending on the user,
         // a host-executed command running) can then take as long as it
         // needs, and a dead shell still surfaces via EOF below.
-        let mut deadline = Some(
-            tokio::time::Instant::now()
-                + approval_response_timeout(self.approval_response_timeout_default),
-        );
+        let mut budget = approval_response_timeout(self.approval_response_timeout_default);
+        if retain_deadline {
+            budget = budget.min(Duration::from_secs(120));
+        }
+        let mut deadline = Some(tokio::time::Instant::now() + budget);
         loop {
             let line = match deadline {
                 Some(deadline) => {
@@ -2742,11 +2783,9 @@ impl CoshCore {
 
             match msg {
                 InputMessage::ApprovalReceipt { request_id } => {
-                    // Disarm only the request this wait owns; a receipt for a
-                    // different id (a concurrent approval observed while this
-                    // wait holds the reader) is dropped, and that request
-                    // simply keeps its residual guard.
-                    if request_id == expected_request_id {
+                    // A receipt can extend a normal host approval wait. A prompt
+                    // continuation retains its deadline until the user decides.
+                    if request_id == expected_request_id && !retain_deadline {
                         deadline = None;
                     }
                 }
@@ -2755,6 +2794,11 @@ impl CoshCore {
                         continue;
                     }
                     match response.response.behavior.as_deref() {
+                        Some("allow_always") if retain_deadline => {
+                            return ApprovalResult::Denied(Some(
+                                "Task updates require a one-time confirmation.".to_string(),
+                            ));
+                        }
                         Some("allow" | "allow_always") => {
                             if self.execution_profile.is_brokered()
                                 && accepted_tool_kind == Some(ToolKind::HostedSideEffect)

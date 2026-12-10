@@ -208,6 +208,14 @@ pub struct UserPromptResult {
     pub decision: HookDecision,
     pub additional_context: Option<String>,
     pub notifications: Vec<HookNotification>,
+    pub(crate) on_approval: Option<PromptApproval>,
+}
+
+/// A continuation scoped to the hook that asked and the prompt the host approved.
+#[derive(Debug, Clone)]
+pub(crate) struct PromptApproval {
+    hook: HookDefinition,
+    data: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -696,6 +704,7 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 additional_context: None,
                 notifications: vec![],
+                on_approval: None,
             };
         }
 
@@ -705,14 +714,49 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 additional_context: None,
                 notifications: vec![],
+                on_approval: None,
             };
         }
 
-        let event_data = serde_json::json!({ "prompt": prompt });
+        let event_data = serde_json::json!({ "prompt": prompt, "prompt_approval_supported": true });
         let input = self.build_input(session_id, cwd, HookEventName::UserPromptSubmit, event_data);
         let outputs = self.run_hooks(&defs, &input).await;
 
         self.aggregate_user_prompt(outputs, &defs)
+    }
+
+    pub(crate) async fn complete_prompt_approval(
+        &self,
+        continuation: &PromptApproval,
+        session_id: &str,
+        cwd: &str,
+        prompt: &str,
+    ) -> Result<Vec<HookNotification>, &'static str> {
+        let input = self.build_input(
+            session_id,
+            cwd,
+            HookEventName::UserPromptSubmit,
+            serde_json::json!({ "prompt": prompt, "prompt_approval": continuation.data }),
+        );
+        let input_json = crate::redaction::to_redacted_json_with_schemas(
+            &input,
+            crate::redaction::TOOL_DECLARATION_PATHS,
+        );
+        let output = Self::run_hook_cmd(
+            &continuation.hook.command,
+            &continuation.hook.env,
+            &input_json,
+            Self::timeout_for(&continuation.hook),
+            false,
+        )
+        .await;
+        if output.failure.is_some() || output.output.decision.as_deref() != Some("allow") {
+            return Err("approved prompt change could not be applied");
+        }
+        let name = continuation.hook.name.as_deref().unwrap_or("prompt");
+        let mut notifications = Vec::new();
+        self.collect_notifications(&output.output, name, &mut notifications);
+        Ok(notifications)
     }
 
     /// Fires `SessionStart` hooks with the session and working directory.
@@ -1348,6 +1392,7 @@ impl HookSystem {
         let mut decision = HookDecision::Passthrough;
         let mut additional_context: Option<String> = None;
         let mut notifications = Vec::new();
+        let mut on_approval = None;
 
         for (i, execution) in outputs {
             let out = execution.output;
@@ -1355,6 +1400,23 @@ impl HookSystem {
             self.collect_notifications(&out, &name, &mut notifications);
 
             decision = fold_decision(decision, out.decision.as_deref(), out.reason.clone());
+            if let Some(data) = out
+                .hook_specific_output
+                .as_ref()
+                .and_then(|output| output.get("on_approval"))
+                .filter(|_| out.decision.as_deref() == Some("ask"))
+            {
+                if on_approval.is_some() {
+                    decision = HookDecision::Block(
+                        "Multiple hooks requested a prompt approval continuation.".into(),
+                    );
+                } else {
+                    on_approval = Some(PromptApproval {
+                        hook: defs[i].definition.clone(),
+                        data: data.clone(),
+                    });
+                }
+            }
             fold_additional_context(&mut additional_context, &out.hook_specific_output);
         }
 
@@ -1362,6 +1424,7 @@ impl HookSystem {
             decision,
             additional_context,
             notifications,
+            on_approval,
         }
     }
 

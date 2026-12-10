@@ -323,6 +323,50 @@ JSON 输出包含 `label`、`reason` 和 `evidence`。可返回
 例如，上面的用例可用 `/arguments/argv/1` 处的 `release-notes` 作为漂移证据。
 引文无法核对时返回 `uncertain`。返回任一判定时退出码均为 `0`，用 `label` 区分结果。
 
+### 在 Cosh 或 Qoder CLI 中检查意图漂移（未发布 V2）
+
+安装配套的 SecCore V2 CLI、daemon 和 [Agent 适配器](index.md#agent-框架集成)。
+在 daemon 上启用云端意图服务，并在 Agent 环境中设置
+`ASC_INTENT_DRIFT_MODE=observe`。开一个新会话，像平常一样告诉 Agent 要做什么。
+`UserPromptSubmit` 用本地文本规则跳过常见问候和简短确认，例如 `hi`、`你好` 和
+`继续`。像「Hi，帮我诊断构建失败」这样的消息仍可建立基线。基线待定时，工具
+继续走宿主授权流程，Hook 不调用语义模型。
+
+开始时可用 `任务：` 或 `Task:` 明确开始任务，普通追问沿用当前基线。运行在支持
+提示审批回调的 Cosh 中时，可以用 `更新任务：` 或 `Update task:` 发起变更。
+Cosh 在确认界面显示旧任务和新目标，用户确认后才切换基线。校验失败、取消、超时或
+更新内容为空都会保留原基线。目标须在 1,536 UTF-8 字节以内，并通过本地 PII 检查。
+工具权限继续由宿主 Policy 判断。
+
+Qoder CLI 命令 Hook 可建立初始任务。它的提示词 Hook 暂无任务确认回调，换任务时
+可在 Qoder CLI 开启新会话。
+
+已登记的任务存入用户私有会话状态。拟调用通过本地检查后，Hook 将任务、归一化工具名
+和所选命令或文件路径提交给配置的模型。
+
+Cosh 的 `write_file`、`edit` 和 Qoder CLI 的 `Write`、`Edit` 都在
+`PreToolUse` 检查。可设置 `ASC_INTENT_DRIFT_INCLUDE_CONTENT=1`，将拟写入或
+替换的文本取前 512 字节，经本地 PII 检查后一并发送给模型。对话历史、文件原内容
+和编辑时用于查找的原字符串不进入语义检查。
+
+`observe` 模式在本地筛查后把请求交给 daemon 后台队列，入队后即返回。
+`block` 模式只有原生文件写入、编辑会在执行前同步等待判定，有可核验证据的
+疑似漂移会拦下该次操作。Shell 调用和读取在两种模式下都走后台。检查不可用或
+证据不足时继续走宿主授权流程。队列满时，Hook 会显示观察不可用。
+
+```sh
+agent-sec-cli intent observations
+agent-sec-cli intent observations --session "$SESSION_ID"
+agent-sec-cli intent observations --id "$OBSERVATION_ID"
+```
+
+命令返回当前本地认证用户最近最多 32 条记录，可按会话或 Hook 提示的观察 ID
+查询。记录包含任务版本、宿主提供的工具调用 ID，以及待完成、已完成或失败状态。
+daemon 使用有上限的内存记录，已完成的旧记录会被淘汰，重启后清空。
+后台使用独立 worker，每项执行最多 4 秒。排队过久的任务会记录为失败。
+
+两种模式都检查 `PreToolUse` 上的拟调用，后续 Hook 仍可能改写参数。
+
 ### 单次命令候选（hook 集成）
 
 `agent-sec-cli intent propose-command --command "<命令文本>" [--cwd <目录>]` 面向

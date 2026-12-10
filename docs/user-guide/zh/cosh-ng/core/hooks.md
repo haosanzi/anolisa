@@ -76,6 +76,13 @@ Cosh 将 `COSH_HOOK_EMPTY_OUTPUT_POLICY` 设置为当次调用实际使用的 `b
 
 ## 添加上下文或子进程变量
 
+当 `UserPromptSubmit` 的输入包含 `prompt_approval_supported: true` 时，Hook
+可用 `decision: "ask"` 请求用户确认，用 `systemMessage` 显示变更预览，并在
+`hookSpecificOutput.on_approval` 中传递回调数据。用户通过宿主确认后，Cosh 会
+再次执行同一个 Hook，在 `prompt_approval` 中传入回调数据，并传入原始提示词。
+回调返回 `decision: "allow"` 后才继续处理提示词。拒绝或超时均结束请求，
+回调最长等待两分钟。
+
 `hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文。`env` 只注入 Hook 子进程：
 
 ```toml

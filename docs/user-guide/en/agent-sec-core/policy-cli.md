@@ -424,6 +424,64 @@ scalar parameter identified by a JSON Pointer relative to `action` or text in th
 `uncertain`. The CLI exits `0` for each returned judgment. Read the label to
 interpret the result.
 
+### Check intent drift in Cosh or Qoder CLI (unreleased V2)
+
+Install the matching SecCore V2 CLI, daemon and [Agent adapter](index.md#agent-framework-integration).
+Enable the daemon's cloud intent service and set `ASC_INTENT_DRIFT_MODE=observe`
+in the Agent's environment. Start a new Agent session and describe the task
+as you normally would. `UserPromptSubmit` skips common greetings and short acknowledgments such as
+`hi`, `你好`, and `continue`. A greeting followed by a task can establish the
+baseline. The initial intake check uses local text rules. A session with no
+baseline leaves tool execution to the host without asking the model.
+
+To be explicit about the first task, start the user message with `Task:` or
+`任务：`. Later follow-ups use that baseline. In a Cosh session with prompt
+approval callbacks, start an update with `Update task:` or `更新任务：`. Cosh
+shows the current and proposed task in its approval prompt. The proposal
+replaces the old task only after the user confirms. Cancellation, timeout,
+or a failed task validation leaves the active baseline in place. An empty
+update leaves the baseline in place. The goal must fit in 1,536 UTF-8 bytes
+and pass local PII screening. The host still applies its permission policy.
+
+The Qoder CLI command-hook integration supports initial task capture. Its
+prompt hook has no confirmation callback for task updates. Start a new
+Qoder CLI session to begin a different task.
+
+The adapter stores the accepted task in private local session state. When a
+proposed action passes local screening, the hook sends the task, normalized
+tool name and the selected command or path to the configured model.
+
+For Cosh `write_file` and `edit` and Qoder CLI `Write` and `Edit`, the hook
+runs at `PreToolUse`. To include up to 512 bytes of proposed text, set
+`ASC_INTENT_DRIFT_INCLUDE_CONTENT=1`. This also screens the excerpt locally
+before sending it. The adapter uses the content or replacement string from
+the pending call. Conversation history, the previous file contents and the
+original matched string are excluded.
+
+In `observe` mode, screened requests enter the daemon's background queue.
+The Hook returns after admission. In `block` mode, native file writes and
+edits wait for the judgment before execution and can be stopped for suspected
+drift with verified evidence. Shell calls and reads use the background queue
+in both modes. Unavailable checks and uncertain judgments continue through
+the host's permission flow. When the queue is full, the Hook reports that
+the observation is unavailable.
+
+```sh
+agent-sec-cli intent observations
+agent-sec-cli intent observations --session "$SESSION_ID"
+agent-sec-cli intent observations --id "$OBSERVATION_ID"
+```
+
+The command returns up to 32 recent records owned by the authenticated local
+user. Records include the task revision, native tool call ID when supplied,
+and the pending, completed, or failed status. The daemon keeps a bounded
+in-memory history. Older completed records can be evicted, and a restart
+clears it. Background jobs use a separate worker with a four-second
+execution budget. A job that waits too long is reported as failed.
+
+Both modes check the call presented at `PreToolUse`. A later hook can rewrite
+the call.
+
 ### Propose for a single hook command
 
 `agent-sec-cli intent propose-command --command "<command text>" [--cwd <dir>]` serves

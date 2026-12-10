@@ -4,6 +4,18 @@
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "^(shell|run_shell_command|read_file|write_file|edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-drift",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 5000
+          }
+        ]
+      },
+      {
         "matcher": "skill",
         "hooks": [
           {
@@ -63,6 +75,17 @@
       }
     ],
     "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-drift",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 5000
+          }
+        ]
+      },
       {
         "hooks": [
           {

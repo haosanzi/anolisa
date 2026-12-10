@@ -6,6 +6,20 @@
         "hooks": [
           {
             "type": "command",
+            "name": "agent-sec-intent-drift",
+            "command": "python3",
+            "args": [
+              "${QODER_PLUGIN_ROOT}/hooks/intent_drift_hook.py"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
             "name": "agent-sec-observability",
             "description": "Records the agent run start for local security observability",
             "command": "python3",
@@ -40,6 +54,20 @@
       }
     ],
     "PreToolUse": [
+      {
+        "matcher": "^(Bash|Read|Write|Edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "agent-sec-intent-drift",
+            "command": "python3",
+            "args": [
+              "${QODER_PLUGIN_ROOT}/hooks/intent_drift_hook.py"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
       {
         "matcher": "",
         "hooks": [
