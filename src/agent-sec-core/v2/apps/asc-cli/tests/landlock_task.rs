@@ -768,6 +768,10 @@ assert subprocess.run([shell, script]).returncode == 37
             .unwrap();
         assert!(!direct.status.success());
         assert!(String::from_utf8_lossy(&direct.stderr).contains("Permission denied"));
+        let detail = String::from_utf8_lossy(&direct.stderr);
+        assert!(detail.contains("[Landlock projection] execute the program (execute)"));
+        assert!(detail.contains("denies it by default"));
+        assert!(detail.contains(blocked.to_str().unwrap()));
         let output = launch(&fixture.policy)
             .args(*mode)
             .args(["--", PYTHON, "-c", script_source])
@@ -782,7 +786,10 @@ assert subprocess.run([shell, script]).returncode == 37
 
         fs::write(
             &fixture.policy,
-            statement("forbid", EXEC, "when", &file(&blocked)),
+            format!(
+                "@id(\"deny-export\")\n{}",
+                statement("forbid", EXEC, "when", &file(&blocked))
+            ),
         )
         .unwrap();
         let denied = launch(&fixture.policy)
@@ -793,6 +800,7 @@ assert subprocess.run([shell, script]).returncode == 37
             .unwrap();
         assert!(!denied.status.success());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("deny-export"));
         fs::write(&fixture.policy, &policy).unwrap();
     }
 }

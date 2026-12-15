@@ -36,12 +36,28 @@ fn remove_access() -> BitFlags<AccessFs> {
 
 pub(super) struct Plan {
     pub access: BTreeMap<Scope, BitFlags<AccessFs>>,
+    pub restrictions: Vec<Restriction>,
     pub diagnostics: Vec<Diagnostic>,
     pub has_applicable_rules: bool,
     pub handles_execution: bool,
 }
 
 impl Plan {
+    // A narrowed grant can also affect siblings outside the original
+    // restriction. Keep its scope separate from explicit Cedar forbids.
+    fn withhold(&mut self, label: &str, access: BitFlags<AccessFs>, scope: Option<&Scope>) {
+        self.restrictions.push(Restriction {
+            id: label.into(),
+            withheld: true,
+            rule: Rule {
+                access,
+                positive: scope.is_some(),
+                scopes: scope.into_iter().cloned().collect(),
+                skips_setattr: false,
+            },
+        });
+    }
+
     fn record(&mut self, kind: DiagnosticKind, statement_id: &str, reason: impl Into<String>) {
         self.diagnostics
             .push(Diagnostic::new(kind, statement_id, reason));
@@ -91,6 +107,7 @@ pub(super) fn compile(
         .any(|path| path == executable);
     let mut plan = Plan {
         access: BTreeMap::new(),
+        restrictions: Vec::new(),
         diagnostics: Vec::new(),
         has_applicable_rules: false,
         handles_execution: false,
@@ -138,6 +155,7 @@ pub(super) fn compile(
                 let (kind, reason) = match (controls_execution, restrict) {
                     (true, true) => {
                         grantable &= !AccessFs::Execute;
+                        plan.withhold(label, AccessFs::Execute.into(), None);
                         (
                             DiagnosticKind::Unenforced,
                             "cannot project execution restriction; withholding all execution grants",
@@ -181,7 +199,39 @@ pub(super) fn compile(
     }
     plan.has_applicable_rules = !statements.is_empty();
     plan.add_grants(&statements, grantable);
+    plan.restrictions.extend(restrictions(statements));
     Ok(plan)
+}
+
+fn restrictions(statements: Vec<Statement<'_>>) -> Vec<Restriction> {
+    // Preserve scope and polarity before dropping the Cedar syntax tree.
+    // A missing grant alone does not identify an explicit forbid.
+    statements
+        .into_iter()
+        .filter(|stmt| stmt.restrict)
+        .map(|stmt| Restriction {
+            id: stmt.label.to_owned(),
+            withheld: stmt.guarded,
+            rule: stmt.rule,
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+pub(super) struct Restriction {
+    pub id: String,
+    pub withheld: bool,
+    rule: Rule,
+}
+
+impl Restriction {
+    pub fn applies(&self, path: &str, access: AccessFs) -> bool {
+        self.rule.access.contains(access)
+            && (self.rule.scopes.iter().any(|scope| {
+                scope.path == path
+                    || (scope.tree && asc_os_permission_types::path_contains(&scope.path, path))
+            }) == self.rule.positive)
+    }
 }
 
 struct Statement<'a> {
@@ -220,6 +270,7 @@ fn grants<'a>(
             // Best-effort can retain broad ordinary reads. Write and advice
             // conflicts always use the narrower effective policy.
             if overlap == Overlap::Partial && (access != read_access() || restriction.guarded) {
+                plan.withhold(restriction.label, access, Some(grant));
                 plan.record(
                     DiagnosticKind::Narrowed,
                     restriction.label,
@@ -282,6 +333,7 @@ enum Overlap {
     Disjoint,
 }
 
+#[derive(Debug)]
 struct Rule {
     access: BitFlags<AccessFs>,
     positive: bool,

@@ -15,7 +15,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::cedar::CedarPolicySource;
@@ -108,8 +108,8 @@ impl Launch<'_> {
     /// so the check's JSON can be redirected to a regular file.
     pub fn check(&self) -> Report {
         let mut report = Report::new(Operation::Check, self.mode);
-        if let Err((stage, error)) = self.install(None, &mut report) {
-            report.reject(stage, &error);
+        if let Err((stage, error)) = self.install(None, &mut report, false) {
+            report.reject(self, stage, &error);
         }
         report
     }
@@ -134,13 +134,36 @@ impl Launch<'_> {
     fn exec_impl(
         &self,
         executable: Option<&Path>,
-        mut emit: impl FnMut(&Report) -> io::Result<()>,
+        emit: impl FnMut(&Report) -> io::Result<()>,
     ) -> Result<Infallible, LandlockError> {
+        self.start(executable, emit, false, |command| Err(command.exec()))
+            .map(|(never, _)| never)
+    }
+
+    /// Spawn a restricted child with post-exec audit logging enabled. The
+    /// supervising thread remains restricted and must reap the child.
+    ///
+    /// # Errors
+    /// Fails before spawn if ABI 7 or rule installation is unavailable.
+    pub fn spawn_audited(
+        &self,
+        emit: impl FnMut(&Report) -> io::Result<()>,
+    ) -> Result<(Child, Report), LandlockError> {
+        self.start(None, emit, true, Command::spawn)
+    }
+
+    fn start<T>(
+        &self,
+        executable: Option<&Path>,
+        mut emit: impl FnMut(&Report) -> io::Result<()>,
+        audit: bool,
+        run: impl FnOnce(&mut Command) -> io::Result<T>,
+    ) -> Result<(T, Report), LandlockError> {
         let mut report = Report::new(Operation::Launch, self.mode);
-        let executable = match self.install(executable, &mut report) {
+        let executable = match self.install(executable, &mut report, audit) {
             Ok(executable) => executable,
             Err((stage, error)) => {
-                report.reject(stage, &error);
+                report.reject(self, stage, &error);
                 emit(&report)?;
                 return Err(error);
             }
@@ -159,20 +182,30 @@ impl Launch<'_> {
             }
         }
         emit(&report)?;
-        let error = Command::new(executable)
-            .args(self.args)
-            .arg0(self.program)
-            .exec();
-        report.reject(FailureStage::Exec, &error);
+        let error = match run(Command::new(&executable).args(self.args).arg0(self.program)) {
+            Ok(child) => return Ok((child, report)),
+            Err(error) => error,
+        };
+        if error.kind() == io::ErrorKind::PermissionDenied
+            && let Some(path) = executable.to_str()
+        {
+            report.explanation = report.explain("execute", path).ok();
+        }
+        let error = LandlockError::Io(error);
+        report.reject(self, FailureStage::Exec, &error);
         emit(&report)?;
-        Err(error.into())
+        Err(error)
     }
 
     fn install(
         &self,
         executable: Option<&Path>,
         report: &mut Report,
+        audit: bool,
     ) -> Result<PathBuf, SetupError> {
+        if audit {
+            report.minimum_abi = 7;
+        }
         let abi = probe_abi();
         report.kernel_abi = abi.as_ref().ok().copied();
         let handled = file_access_for_abi(report.kernel_abi.unwrap_or(3));
@@ -212,6 +245,7 @@ impl Launch<'_> {
             })
             .collect();
         report.diagnostics = plan.diagnostics;
+        report.restrictions = plan.restrictions;
         validate_projection(plan.has_applicable_rules, report)
             .map_err(|error| (FailureStage::Policy, error))?;
 
@@ -222,7 +256,7 @@ impl Launch<'_> {
         .map_err(|error| (FailureStage::AbiProbe, error))?;
 
         verify_descriptors(report.operation).map_err(|error| (FailureStage::Descriptors, error))?;
-        install_rules(handled, plan.access, &mut report.projected).inspect_err(|error| {
+        install_rules(handled, plan.access, &mut report.projected, audit).inspect_err(|error| {
             if error.0 == FailureStage::Installation {
                 report.installation = Installation::Failed;
             }
@@ -352,6 +386,7 @@ fn install_rules(
     handled: BitFlags<AccessFs>,
     access: BTreeMap<crate::policy::Scope, BitFlags<AccessFs>>,
     projected: &mut [ProjectedRule],
+    audit: bool,
 ) -> Result<(), SetupError> {
     let mut rules = create_ruleset(handled).map_err(|error| (FailureStage::Installation, error))?;
     for (scope, access) in access {
@@ -379,6 +414,11 @@ fn install_rules(
         };
         rules = rules
             .add_rule(PathBeneath::new(descriptor, access))
+            .map_err(|error| (FailureStage::Installation, error.into()))?;
+    }
+    if audit {
+        rules = rules
+            .log_new_exec(true)
             .map_err(|error| (FailureStage::Installation, error.into()))?;
     }
     apply_ruleset(rules).map_err(|error| (FailureStage::Installation, error))

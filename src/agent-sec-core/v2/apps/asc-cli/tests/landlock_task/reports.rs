@@ -17,6 +17,109 @@ fn kernel_tests_enabled() -> bool {
 }
 
 #[test]
+fn explanation_is_a_policy_comparison_not_an_execution() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let writable = fixture.root.join("read-write");
+    let private = fixture.root.join("private");
+    fs::write(
+        &fixture.policy,
+        statement("permit", READ_WRITE, "when", &tree(&writable))
+            + "@id(\"protect-private\")\n"
+            + &statement("forbid", READ, "when", &tree(&private)),
+    )
+    .unwrap();
+    let run = |access: &str, path: &Path| {
+        launch(&fixture.policy)
+            .args(["--best-effort", "--explain", access])
+            .arg(path)
+            .args(["--", "/bin/sh", "-c", "echo TARGET_STARTED"])
+            .output()
+            .unwrap()
+    };
+    let explain = |access, path: &Path| {
+        let output = run(access, path);
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["decision"], "allow");
+        let detail = &report["explanation"];
+        assert_eq!(detail["source"], "landlock");
+        assert_eq!(detail["evidence"], "projection");
+        assert_eq!(detail["resource"], path.to_str().unwrap());
+        assert_eq!(detail["access"], access);
+        detail.clone()
+    };
+    assert_eq!(
+        explain("write_file", &writable.join("report"))["reason"],
+        "granted"
+    );
+    let missing = explain("make_reg", &fixture.root.join("read-write-other"));
+    assert_eq!(missing["reason"], "default_deny");
+    assert_eq!(missing["action"], "file.write");
+    assert_eq!(missing["statement_ids"], serde_json::json!([]));
+    let restricted = explain("read_file", &private.join("data"));
+    assert_eq!(restricted["reason"], "explicit_forbid");
+    assert_eq!(restricted["statement_ids"][0], "protect-private");
+    assert_eq!(
+        explain("execute", Path::new("/bin/sh"))["reason"],
+        "unhandled"
+    );
+    assert!(!run("unknown", &private).status.success());
+    assert!(
+        !run("read_file", Path::new("/tmp/../private"))
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn target_errors_include_the_program_without_arguments() {
+    let output = launch(Path::new("unused"))
+        .args([
+            "--check",
+            "--",
+            "/nonexistent/asc-no-program",
+            "sensitive-argument",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["action"], "resolve_target");
+    assert_eq!(report["error"]["resource"], "/nonexistent/asc-no-program");
+    assert!(!report.to_string().contains("sensitive-argument"));
+}
+
+#[test]
+fn audit_never_runs_the_target_without_the_required_abi() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let probe = Command::new(CLI)
+        .args(["landlock", "--probe"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    if report["kernel_abi"].as_u64().unwrap() >= 7 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let result = launch(&fixture.policy)
+        .args(["--audit", "--", "/bin/sh", "-c", "echo TARGET_STARTED"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("Landlock audit") || stderr.contains("required ABI 7"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn strict_check_reports_read_conflict_and_candidate_rules() {
     let fixture = Fixture::new();
     let policy = fixture.root.join("mixed.cedar");
@@ -51,6 +154,15 @@ permit(principal, action == SecCore::Action::"network.use", resource == SecCore:
     assert_eq!(report["decision"], "reject");
     assert_eq!(report["installation"], "not_attempted");
     assert_eq!(report["error"]["stage"], "policy");
+    assert_eq!(report["error"]["source"], "landlock_launcher");
+    assert_eq!(report["error"]["action"], "project_policy");
+    assert_eq!(report["error"]["resource"], policy.to_str().unwrap());
+    assert!(
+        report["error"]["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("--check")
+    );
     let projected_write = |report: &Value| {
         let abi = report["kernel_abi"].as_u64().unwrap_or(3);
         let grant = report["projected"]
@@ -289,6 +401,50 @@ fn with_status_pipe(policy: &Path) -> Command {
 }
 
 #[test]
+#[ignore = "requires ABI 7, enabled Linux audit and CAP_AUDIT_READ"]
+fn audit_reports_real_denials_without_changing_the_target_exit_code() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("read-only/space name");
+    fs::write(&path, "original").unwrap();
+    fs::write(
+        &fixture.policy,
+        statement("permit", READ, "when", &tree(Path::new("/"))),
+    )
+    .unwrap();
+    let output = with_status_pipe(&fixture.policy)
+        .args([
+            "--audit",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo no >> \"$1\"; exit 42",
+            "test",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    let reports = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(reports[0]["decision"], "allow");
+    assert!(
+        reports.iter().any(|record| {
+            let detail = &record["explanation"];
+            record["operation"] == "runtime"
+                && record["decision"] == "reject"
+                && detail["evidence"] == "kernel_audit"
+                && detail["access"] == "write_file"
+                && detail["resource"] == path.to_str().unwrap()
+                && detail["reason"] == "default_deny"
+        }),
+        "{reports:?}"
+    );
+}
+
+#[test]
 fn launch_rejects_a_status_pipe_shared_with_the_target() {
     let fixture = Fixture::new();
     let output = Command::new("/bin/sh")
@@ -459,6 +615,15 @@ fn status_pipe_distinguishes_exec_failure_after_installation() {
     assert_eq!(reports[0]["decision"], "allow");
     assert_eq!(reports[1]["decision"], "reject");
     assert_eq!(reports[1]["error"]["stage"], "exec");
+    assert_eq!(reports[1]["error"]["source"], "unknown");
+    // Some hosts reject the script before resolving the missing interpreter.
+    let errno = reports[1]["error"]["errno"].as_i64().unwrap();
+    if errno == i64::from(libc::EACCES) {
+        assert_eq!(reports[1]["explanation"]["reason"], "unhandled");
+    } else {
+        assert_eq!(errno, i64::from(libc::ENOENT));
+        assert!(reports[1].get("explanation").is_none());
+    }
     assert_eq!(reports[1]["installation"], "installed");
 }
 

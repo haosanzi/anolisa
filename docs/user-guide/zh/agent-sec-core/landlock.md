@@ -91,3 +91,64 @@ agent-sec-cli landlock --check --best-effort --policy policy.cedar -- /bin/true
 参数和工作目录谓词需要运行时授权。严格模式会拒绝无法映射的适用执行规则。
 `--best-effort` 继续由 Landlock 管控执行，并撤去无法映射的执行授权。如果无法映射的是
 执行限制，则撤去全部执行授权。没有适用执行规则的策略保留工作负载原有的执行权限。
+
+## 排查被拒绝的操作
+
+使用 `landlock --help` 中列出 `--explain` 和 `--audit` 的源码构建。启动失败时，
+标准错误会提示动作和资源。例如，可执行文件不在授权范围内时，可能会多出下面一行。
+
+```text
+[Landlock projection] execute the program (execute), path "/opt/tools/export". No projected grant covers this access. Landlock denies it by default. Check file.exec grants for the program and its interpreter.
+```
+
+失败时，`--check` 和 `--status-fd` 会在 `error` 中报告阶段、消息、`source`、
+`action`、`resource`、`suggestion` 和可获取的 `errno`。exec 失败的来源为
+`unknown`。文件权限、解释器或挂载选项也可能阻止执行。
+
+### 不重复执行操作，直接检查策略
+
+使用原来的策略、模式和程序，提供上表中的权限名和规范化绝对路径。
+新建或删除文件时检查父目录。打开并清空已有文件时，分别检查 `write_file` 和 `truncate`。
+
+```bash
+agent-sec-cli landlock --explain write_file /workspace/report.txt --policy policy.cedar -- /bin/sh
+agent-sec-cli landlock --explain make_reg /workspace --policy policy.cedar -- /bin/sh
+```
+
+与 `--check` 相同，退出码 0 和 `decision=allow` 表示规则安装成功。命令不会运行目标程序。
+具体权限结果见 `explanation`。例如，策略只授予读取权限时，第一条查询会返回以下字段。
+
+```json
+{
+  "source": "landlock",
+  "evidence": "projection",
+  "action": "file.write",
+  "resource": "/workspace/report.txt",
+  "access": "write_file",
+  "reason": "default_deny",
+  "statement_ids": []
+}
+```
+
+- `default_deny` 表示默认拒绝，可从 `projected` 中选择已授权的合适路径。
+  对于 `explicit_forbid` 或 `withheld`，请核对 `statement_ids` 和 `diagnostics`。
+- 对于 `granted` 或 `unhandled`，请检查其他所需权限、挂载权限和路径实际指向的对象。
+  仅靠路径比较无法确定先前操作被哪一层拒绝。遇到 `abi_limit` 时，用 `--probe` 核对内核 ABI。
+
+### 观察运行时拒绝
+
+`--audit` 要求 Landlock ABI 7 及以上、宿主机 PID 命名空间、已启用的 Linux 审计和
+读取审计多播的权限（`CAP_AUDIT_READ`）。仅在已有权读取宿主机审计记录的环境中使用。
+请勿为诊断提升工作负载的权限。旧内核请用 `--explain`。ABI 不支持或订阅失败会阻止启动。
+
+```bash
+agent-sec-cli landlock --audit --policy policy.cedar -- /bin/cat /workspace/input.txt
+```
+
+此模式监督子进程，保留标准流，并返回子进程退出码（信号终止时为 128 加信号编号）。
+来自本次启动器 [Landlock 审计域](https://docs.kernel.org/7.0/admin-guide/LSM/landlock.html)
+的文件系统拒绝会显示在标准错误中。使用 `--status-fd` 时，请在执行期间持续读取管道。
+额外的 `operation=runtime` 记录包含域标识，每项被拒权限各有一条
+`evidence=kernel_audit` 的解释。程序即使处理了拒绝并成功退出，也可能有拒绝记录。
+遇到 `object_mismatch` 时，检查路径别名或对象变化。内核提供被拒权限与对象，语句 ID
+来自策略映射。审计过滤、延迟或丢失都可能导致记录缺失，不能据此判断操作已获准。

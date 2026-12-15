@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]
+mod explanation;
+#[cfg(target_os = "linux")]
 mod launch;
 #[cfg(target_os = "linux")]
 mod policy;
@@ -11,6 +13,8 @@ mod projection;
 #[cfg(target_os = "linux")]
 mod report;
 
+#[cfg(target_os = "linux")]
+pub use explanation::Explanation;
 #[cfg(target_os = "linux")]
 pub use launch::{Launch, ProbeReport, exec, exec_best_effort, open_status_pipe, probe};
 #[cfg(target_os = "linux")]

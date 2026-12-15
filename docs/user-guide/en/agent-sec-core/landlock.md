@@ -105,3 +105,75 @@ Strict mode rejects an applicable execution statement it cannot project.
 execution grants. If an execution restriction cannot be projected, it
 withholds all execution grants. A policy with no applicable execution
 statements preserves the workload's existing execution access.
+
+## Diagnose a denied operation
+
+Use a source build whose `landlock --help` includes `--explain` and `--audit`.
+A launch failure on stderr identifies the action and resource. For example, an
+executable outside the allowed paths can produce this additional line.
+
+```text
+[Landlock projection] execute the program (execute), path "/opt/tools/export". No projected grant covers this access. Landlock denies it by default. Check file.exec grants for the program and its interpreter.
+```
+
+On failure, `--check` and `--status-fd` include `error.source`, `action`,
+`resource`, `suggestion` and, when available, `errno` alongside the stage and
+message. An exec error has source `unknown`. File modes, an interpreter or a
+mount can also prevent execution.
+
+### Check the policy without repeating the operation
+
+Use the original policy, mode and program. Supply a right from the table above
+and a canonical absolute path. For creation and removal, check the parent
+directory. For an existing file opened with truncation, check both
+`write_file` and `truncate`.
+
+```bash
+agent-sec-cli landlock --explain write_file /workspace/report.txt --policy policy.cedar -- /bin/sh
+agent-sec-cli landlock --explain make_reg /workspace --policy policy.cedar -- /bin/sh
+```
+
+Like `--check`, exit status 0 and `decision=allow` mean installation succeeded.
+The command does not run the target. Read `explanation` for the access result.
+For example, a policy that grants only reads produces these fields for the first query.
+
+```json
+{
+  "source": "landlock",
+  "evidence": "projection",
+  "action": "file.write",
+  "resource": "/workspace/report.txt",
+  "access": "write_file",
+  "reason": "default_deny",
+  "statement_ids": []
+}
+```
+
+- For `default_deny`, choose a suitable authorized path in `projected`.
+  For `explicit_forbid` or `withheld`, review `statement_ids` and `diagnostics`.
+- For `granted` or `unhandled`, check other rights, mount permissions and the
+  resolved object. A path comparison cannot establish which layer denied an
+  earlier operation. For `abi_limit`, check the kernel version with `--probe`.
+
+### Observe runtime denials
+
+`--audit` requires Landlock ABI 7 or later, the host PID namespace, Linux
+audit enabled and permission to read audit multicast (`CAP_AUDIT_READ`).
+Use it only in an environment already authorized to read host audit records.
+Do not elevate the workload to enable diagnostics. On older kernels use
+`--explain`. An unsupported ABI or failed subscription stops launch.
+
+```bash
+agent-sec-cli landlock --audit --policy policy.cedar -- /bin/cat /workspace/input.txt
+```
+
+This mode supervises a child, keeps its standard streams and returns its exit
+code (128 plus the signal for signal termination). It reports filesystem
+denials from this launcher's [Landlock audit domain](https://docs.kernel.org/7.0/admin-guide/LSM/landlock.html)
+on stderr. With `--status-fd`, drain the pipe throughout execution. Additional
+`operation=runtime` records include the domain and an explanation per denied
+right with `evidence=kernel_audit`. A denial can occur even if the program
+handles it and succeeds. For `object_mismatch`, check aliases or path changes.
+The kernel identifies the denied right and object. Statement IDs come from the
+policy projection. Filtered, delayed or lost events can leave gaps. Absence of
+a report does not prove permission.

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::{Explanation, LandlockError, Launch, projection::Restriction};
 use landlock::{AccessFs, BitFlags};
 use serde::Serialize;
 
@@ -132,28 +133,34 @@ pub struct ProjectedRule {
     pub access: Vec<&'static str>,
 }
 
+pub(super) const RIGHTS: &[(AccessFs, &str, &str)] = &[
+    (AccessFs::Execute, "execute", "execute the program"),
+    (AccessFs::ReadFile, "read_file", "read the file"),
+    (AccessFs::ReadDir, "read_dir", "list the directory"),
+    (AccessFs::WriteFile, "write_file", "write to the file"),
+    (AccessFs::Truncate, "truncate", "truncate the file"),
+    (
+        AccessFs::RemoveDir,
+        "remove_dir",
+        "remove a directory entry",
+    ),
+    (AccessFs::RemoveFile, "remove_file", "remove a file entry"),
+    (AccessFs::MakeChar, "make_char", "add a character device"),
+    (AccessFs::MakeDir, "make_dir", "create a directory"),
+    (AccessFs::MakeReg, "make_reg", "create a regular file"),
+    (AccessFs::MakeSock, "make_sock", "add a socket"),
+    (AccessFs::MakeFifo, "make_fifo", "add a FIFO"),
+    (AccessFs::MakeBlock, "make_block", "add a block device"),
+    (AccessFs::MakeSym, "make_sym", "add a symbolic link"),
+    (AccessFs::Refer, "refer", "move or link across directories"),
+    (AccessFs::IoctlDev, "ioctl_dev", "issue a device ioctl"),
+];
+
 pub(super) fn access_names(access: BitFlags<AccessFs>) -> Vec<&'static str> {
-    [
-        (AccessFs::Execute, "execute"),
-        (AccessFs::ReadFile, "read_file"),
-        (AccessFs::ReadDir, "read_dir"),
-        (AccessFs::WriteFile, "write_file"),
-        (AccessFs::Truncate, "truncate"),
-        (AccessFs::RemoveDir, "remove_dir"),
-        (AccessFs::RemoveFile, "remove_file"),
-        (AccessFs::MakeChar, "make_char"),
-        (AccessFs::MakeDir, "make_dir"),
-        (AccessFs::MakeReg, "make_reg"),
-        (AccessFs::MakeSock, "make_sock"),
-        (AccessFs::MakeFifo, "make_fifo"),
-        (AccessFs::MakeBlock, "make_block"),
-        (AccessFs::MakeSym, "make_sym"),
-        (AccessFs::Refer, "refer"),
-        (AccessFs::IoctlDev, "ioctl_dev"),
-    ]
-    .into_iter()
-    .filter_map(|(right, name)| access.contains(right).then_some(name))
-    .collect()
+    RIGHTS
+        .iter()
+        .filter_map(|&(right, name, _)| access.contains(right).then_some(name))
+        .collect()
 }
 
 /// Stage at which the launcher refused or failed.
@@ -181,6 +188,17 @@ pub struct ReportError {
     pub stage: FailureStage,
     /// Human-readable reason.
     pub message: String,
+    /// Component that reported the failure. An exec error can have other causes.
+    pub source: &'static str,
+    /// Launcher operation that failed.
+    pub action: &'static str,
+    /// Target program, policy file or environment prerequisite.
+    pub resource: String,
+    /// Original OS error number when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errno: Option<i32>,
+    /// A safe next step for the caller.
+    pub suggestion: &'static str,
 }
 
 /// Versioned JSON facts for a standalone check or pre-exec launch.
@@ -210,6 +228,11 @@ pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
     /// First failure, if any.
     pub error: Option<ReportError>,
+    /// Path-based policy context, independent of the installation decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Explanation>,
+    #[serde(skip)]
+    pub(super) restrictions: Vec<Restriction>,
 }
 
 impl Report {
@@ -231,14 +254,77 @@ impl Report {
             projected: Vec::new(),
             diagnostics: Vec::new(),
             error: None,
+            explanation: None,
+            restrictions: Vec::new(),
         }
     }
 
-    pub(super) fn reject(&mut self, stage: FailureStage, error: &impl fmt::Display) {
+    pub(super) fn reject(
+        &mut self,
+        launch: &Launch<'_>,
+        stage: FailureStage,
+        error: &LandlockError,
+    ) {
+        let (action, resource, suggestion) = match stage {
+            FailureStage::Target => (
+                "resolve_target",
+                launch.program.to_string_lossy().into_owned(),
+                "Check the program path, PATH and executable permissions.",
+            ),
+            FailureStage::Policy => (
+                "project_policy",
+                launch.policy_path.to_string_lossy().into_owned(),
+                "Check Cedar statements and grant paths with landlock --check.",
+            ),
+            FailureStage::AbiProbe => (
+                "query_abi",
+                "kernel".into(),
+                "Run landlock --probe in the same environment.",
+            ),
+            FailureStage::Descriptors => (
+                "validate_descriptors",
+                "inherited descriptors".into(),
+                "Check standard streams and close unnecessary descriptors.",
+            ),
+            FailureStage::Installation => (
+                "install_ruleset",
+                launch.policy_path.to_string_lossy().into_owned(),
+                "Check kernel support with landlock --probe and review the selected grants.",
+            ),
+            FailureStage::Exec => (
+                "file.exec",
+                launch.program.to_string_lossy().into_owned(),
+                "Check the executable, its interpreter and mount permissions.",
+            ),
+        };
+        let errno = match error {
+            LandlockError::Io(e) | LandlockError::AbiQuery { source: e, .. } => e.raw_os_error(),
+            LandlockError::Fs(e) => Some(e.raw_os_error()),
+            _ => None,
+        };
         self.decision = Decision::Reject;
         self.error = Some(ReportError {
+            source: if stage == FailureStage::Exec {
+                "unknown"
+            } else {
+                "landlock_launcher"
+            },
+            action,
+            resource,
             stage,
+            errno,
+            suggestion,
             message: error.to_string(),
         });
+    }
+}
+
+impl fmt::Display for ReportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[Landlock launcher] {} {:?} failed: {}. {}",
+            self.action, self.resource, self.message, self.suggestion
+        )
     }
 }

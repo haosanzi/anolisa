@@ -236,6 +236,7 @@ test-landlock-coverage: ## Add standalone Landlock kernel samples to the V2 prof
 	@if [ "$(ASC_TASK_LANDLOCK_INTEGRATION)" = 1 ] || sudo -n grep -qw landlock /sys/kernel/security/lsm; then \
 		cd v2 && export ASC_TASK_LANDLOCK_INTEGRATION=1 && \
 		cargo llvm-cov --locked --no-report -p asc-landlock --lib && \
+		cargo llvm-cov --locked --no-report -p asc-cli --lib -- commands::landlock:: && \
 		cargo llvm-cov --locked --no-report -p asc-cli --test landlock_task && \
 		if sudo -n true; then \
 			set -eu; \

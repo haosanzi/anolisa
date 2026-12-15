@@ -88,6 +88,7 @@ fn kernel_installation_honors_selected_abi_masks() {
                     ),
                 ]),
                 &mut [],
+                false,
             )
             .unwrap();
             assert!(fs::read(readonly.join("data")).is_ok());
