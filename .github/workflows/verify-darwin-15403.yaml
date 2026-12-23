@@ -21,6 +21,7 @@ jobs:
           set -eu
           test "$(uname -sm)" = "Linux x86_64"
           rustc -Vv
+          rustc --print cfg --target aarch64-apple-darwin
           rustup target add aarch64-apple-darwin
           tools=$(mktemp -d)
           cd "$tools"
@@ -28,10 +29,11 @@ jobs:
           echo '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz' | sha256sum -c -
           tar -xf zig.tar.xz --strip-components=1
           export PATH="$tools:$PATH"
-          printf '%s\n' '#!/bin/sh' 'exec zig cc -target aarch64-macos "$@"' > "$tools/darwin-cc"
+          zig version
+          printf '%s\n' '#!/bin/sh' 'exec zig cc -target aarch64-macos "$@"' > "$tools/darwin-clang"
           printf '%s\n' '#!/bin/sh' 'exec zig ar "$@"' > "$tools/darwin-ar"
-          chmod +x "$tools/darwin-cc" "$tools/darwin-ar"
-          export CC_aarch64_apple_darwin="$tools/darwin-cc"
+          chmod +x "$tools/darwin-clang" "$tools/darwin-ar"
+          export CC_aarch64_apple_darwin="$tools/darwin-clang"
           export AR_aarch64_apple_darwin="$tools/darwin-ar"
           cd /src/src/agent-sec-core/v2
           cargo check --locked --workspace --all-targets --target aarch64-apple-darwin \
