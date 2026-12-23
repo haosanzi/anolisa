@@ -15,9 +15,10 @@ jobs:
           persist-credentials: false
       - name: Run the Darwin check and Linux storage tests
         run: |
-          docker run --rm -i --platform linux/amd64 -v "$PWD:/src:ro" \
+          git archive HEAD src/agent-sec-core LICENSE | docker run --rm -i --platform linux/amd64 \
             -e CARGO_TARGET_DIR=/tmp/target -e CARGO_PROFILE_TEST_DEBUG=0 \
-            rust:1.89.0-bookworm bash -se <<'PROBE'
+            -e CARGO_BUILD_JOBS=3 rust:1.89.0-bookworm bash -euc 'mkdir -p /src
+          tar -x -C /src
           set -eu
           test "$(uname -sm)" = "Linux x86_64"
           rustc -Vv
@@ -26,12 +27,12 @@ jobs:
           tools=$(mktemp -d)
           cd "$tools"
           curl -fsSL --retry 3 https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o zig.tar.xz
-          echo '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz' | sha256sum -c -
+          echo '\''24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz'\'' | sha256sum -c -
           tar -xf zig.tar.xz --strip-components=1
           export PATH="$tools:$PATH"
           zig version
-          printf '%s\n' '#!/bin/sh' 'exec zig cc -target aarch64-macos "$@"' > "$tools/darwin-clang"
-          printf '%s\n' '#!/bin/sh' 'exec zig ar "$@"' > "$tools/darwin-ar"
+          printf '\''%s\n'\'' '\''#!/bin/sh'\'' '\''exec zig cc -target aarch64-macos "$@"'\'' > "$tools/darwin-clang"
+          printf '\''%s\n'\'' '\''#!/bin/sh'\'' '\''exec zig ar "$@"'\'' > "$tools/darwin-ar"
           chmod +x "$tools/darwin-clang" "$tools/darwin-ar"
           export CC_aarch64_apple_darwin="$tools/darwin-clang"
           export AR_aarch64_apple_darwin="$tools/darwin-ar"
@@ -39,5 +40,4 @@ jobs:
           cargo check --locked --workspace --all-targets --target aarch64-apple-darwin \
             --exclude asc-lua-lsm-client --exclude asc-lua-lsm
           cargo test --locked -p asc-capability-skill-sec --lib ledger::storage::tests
-          cargo test --locked -p asc-policy-repository-sqlite --lib lease_verification_
-          PROBE
+          cargo test --locked -p asc-policy-repository-sqlite --lib lease_verification_'
